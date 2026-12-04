@@ -18,9 +18,56 @@
 #include <linux/string.h>
 #include <net/mtk_httpd.h>
 
+#ifdef CONFIG_BUTTON
+#include <button.h>
+#include <dm.h>
+#include <dm/uclass.h>
+#endif
+
 #include <failsafe/internal.h>
 
 #define ENV_NAME_MAX_LEN 128
+
+#ifdef CONFIG_BUTTON
+#define ENV_BUTTON_LABEL_MAX 128
+#define ENV_BUTTONS_JSON_MAX 16384
+
+static bool env_button_label_valid(const char *label, size_t *len)
+{
+	size_t label_len;
+
+	if (!label || !label[0])
+		return false;
+
+	label_len = strnlen(label, ENV_BUTTON_LABEL_MAX);
+	if (!label_len || label_len >= ENV_BUTTON_LABEL_MAX ||
+	    strchr(label, ','))
+		return false;
+
+	*len = label_len;
+	return true;
+}
+
+static size_t env_buttons_json_size(void)
+{
+	struct udevice *dev;
+	struct uclass *uc;
+	size_t size = 3;
+
+	uclass_id_foreach_dev(UCLASS_BUTTON, dev, uc) {
+		struct button_uc_plat *plat = dev_get_uclass_plat(dev);
+		size_t label_len;
+
+		if (!plat || !env_button_label_valid(plat->label, &label_len))
+			continue;
+		if (size > ENV_BUTTONS_JSON_MAX - label_len * 6 - 3)
+			return 0;
+		size += label_len * 6 + 3;
+	}
+
+	return size;
+}
+#endif
 
 #ifdef CONFIG_WEBUI_FAILSAFE_ENV_CUSTOM_ENV
 #define CUSTOM_ENV_LOADED_FLAG "failsafe_custom_env_loaded"
@@ -502,6 +549,84 @@ void env_size_handler(enum httpd_uri_handler_status status,
 	response->session_data = out;
 }
 
+void env_buttons_handler(enum httpd_uri_handler_status status,
+	struct httpd_request *request,
+	struct httpd_response *response)
+{
+	if (status == HTTP_CB_CLOSED) {
+		failsafe_free_session(status, response);
+		return;
+	}
+
+	if (status != HTTP_CB_NEW)
+		return;
+
+	if (!request || request->method != HTTP_GET) {
+		failsafe_http_reply_json(response, 405, "{\"error\":\"method\"}");
+		return;
+	}
+
+#ifdef CONFIG_BUTTON
+	{
+		struct udevice *dev;
+		struct uclass *uc;
+		size_t capacity = env_buttons_json_size();
+		size_t used = 1;
+		bool first = true;
+		char *out;
+
+		if (!capacity) {
+			failsafe_http_reply_json(response, 500,
+						 "{\"error\":\"too many button labels\"}");
+			return;
+		}
+
+		out = malloc(capacity);
+		if (!out) {
+			failsafe_http_reply_json(response, 500,
+						 "{\"error\":\"out of memory\"}");
+			return;
+		}
+
+		out[0] = '[';
+		uclass_id_foreach_dev(UCLASS_BUTTON, dev, uc) {
+			struct button_uc_plat *plat = dev_get_uclass_plat(dev);
+			char escaped[ENV_BUTTON_LABEL_MAX * 6 + 1];
+			size_t label_len;
+			int n;
+
+			if (!plat ||
+			    !env_button_label_valid(plat->label, &label_len))
+				continue;
+
+			json_escape(escaped, sizeof(escaped), plat->label);
+			n = snprintf(out + used, capacity - used, "%s\"%s\"",
+				     first ? "" : ",", escaped);
+			if (n < 0 || (size_t)n >= capacity - used) {
+				free(out);
+				failsafe_http_reply_json(response, 500,
+							 "{\"error\":\"button list format failed\"}");
+				return;
+			}
+			used += n;
+			first = false;
+		}
+		out[used++] = ']';
+		out[used] = '\0';
+
+		response->status = HTTP_RESP_STD;
+		response->data = out;
+		response->size = used;
+		response->info.code = 200;
+		response->info.connection_close = 1;
+		response->info.content_type = "application/json";
+		response->session_data = out;
+	}
+#else
+	failsafe_http_reply_json(response, 200, "[]");
+#endif
+}
+
 #ifdef CONFIG_WEBUI_FAILSAFE_ENV
 void env_register_handlers(struct httpd_instance *inst)
 {
@@ -513,5 +638,7 @@ void env_register_handlers(struct httpd_instance *inst)
 	httpd_register_uri_handler(inst, "/env/reset", &env_reset_handler, NULL);
 	httpd_register_uri_handler(inst, "/env/restore", &env_restore_handler, NULL);
 	httpd_register_uri_handler(inst, "/env/size", &env_size_handler, NULL);
+	httpd_register_uri_handler(inst, "/env/buttons", &env_buttons_handler,
+				   NULL);
 }
 #endif
