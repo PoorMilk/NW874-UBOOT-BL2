@@ -3,7 +3,7 @@ name: 360T7 U-Boot & BL2 (256M)
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 20 * * *'
+    - cron: '0 4 * * 3'
 
 permissions:
   contents: write
